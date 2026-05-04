@@ -458,4 +458,4 @@ if __name__ == "__main__":
     # allowed_paths 沒啥用 share = True 產生公開連結
     input_model_dir = os.path.join(PROJECT_ROOT, "input_model")
     # print(f"allowed_paths = [{input_model_dir}]")
-    demo.launch(server_name="127.0.0.1", server_port=8000, share=True, allowed_paths=[input_model_dir], css=css_path)
+    demo.launch(server_name="127.0.0.1", server_port=7999, share=True, allowed_paths=[input_model_dir], css=css_path)
