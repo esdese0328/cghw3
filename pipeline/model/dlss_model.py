@@ -19,6 +19,26 @@ def create_window(window_size, channel):
     window = _2D_window.expand(channel, 1, window_size, window_size).contiguous()
     return window
 
+def ssim(img1, img2, window_size=11):
+    channel = img1.size(1)
+    window = create_window(window_size, channel).to(device=img1.device, dtype=img1.dtype)
+
+    mu1 = F.conv2d(img1, window, padding=window_size // 2, groups=channel)
+    mu2 = F.conv2d(img2, window, padding=window_size // 2, groups=channel)
+
+    mu1_sq = mu1.pow(2)
+    mu2_sq = mu2.pow(2)
+    mu1_mu2 = mu1 * mu2
+
+    sigma1_sq = F.conv2d(img1 * img1, window, padding=window_size // 2, groups=channel) - mu1_sq
+    sigma2_sq = F.conv2d(img2 * img2, window, padding=window_size // 2, groups=channel) - mu2_sq
+    sigma12 = F.conv2d(img1 * img2, window, padding=window_size // 2, groups=channel) - mu1_mu2
+
+    c1 = 0.01 ** 2
+    c2 = 0.03 ** 2
+    ssim_map = ((2 * mu1_mu2 + c1) * (2 * sigma12 + c2)) / ((mu1_sq + mu2_sq + c1) * (sigma1_sq + sigma2_sq + c2))
+    return ssim_map.mean()
+
 
 class ESPCN(nn.Module):
     """
@@ -139,6 +159,7 @@ class AIUpscaler:
         for epoch in pbar:
             epoch_loss = 0.0
             epoch_mse = 0.0
+            epoch_ssim = 0.0
 
             
             # Shuffle dataset manually
@@ -160,25 +181,28 @@ class AIUpscaler:
                 
                 # Loss
                 mse_loss = F.mse_loss(pred_hr, b_hr_color)
+                ssim_score = ssim(pred_hr, b_hr_color)
 
-                loss = mse_loss
+                loss = mse_loss + (1.0 - ssim_score)
                 
                 loss.backward()
                 optimizer.step()
                 
                 epoch_loss += loss.item() * len(batch_idx)
                 epoch_mse += mse_loss.item() * len(batch_idx)
+                epoch_ssim += ssim_score.item() * len(batch_idx)
 
             
             # Average loss for the epoch
             epoch_loss /= dataset_size
             epoch_mse /= dataset_size
+            epoch_ssim /= dataset_size
 
             
-            pbar.set_postfix({'Loss': f"{epoch_loss:.4f}", 'MSE': f"{epoch_mse:.4f}"})
+            pbar.set_postfix({'Loss': f"{epoch_loss:.4f}", 'MSE': f"{epoch_mse:.4f}", 'SSIM': f"{epoch_ssim:.4f}"})
             
             if (epoch + 1) % max(1, epochs // 10) == 0 or epoch == epochs - 1:
-                log_msg = f"Epoch [{epoch+1}/{epochs}], Loss: {epoch_loss:.4f} (MSE: {epoch_mse:.4f})"
+                log_msg = f"Epoch [{epoch+1}/{epochs}], Loss: {epoch_loss:.4f} (MSE: {epoch_mse:.4f}, SSIM: {epoch_ssim:.4f})"
                 logs.append(log_msg)
         
         # Save weights
@@ -214,17 +238,24 @@ class AIUpscaler:
         h, w = color_np.shape[:2]
         
         # Step 1: Concatenate color (H,W,3) and depth (H,W,1)
+        depth_np = depth_np[..., None]
+        model_input = np.concatenate([color_np, depth_np], axis=2).astype(np.float32)
 
         # Step 2: Transpose to (C, H, W) and add batch dim -> (1, 4, H, W)
+        model_input = np.transpose(model_input, (2, 0, 1))[None, ...]
 
         
         # Step 3: Convert to torch tensor
+        input_t = torch.from_numpy(model_input).to(self.device).float()
         
         # Step 4: Inference
-
+        self.model.eval()
+        output_t = self.model(input_t)
         
         # Step 5: Convert back to numpy (H_out, W_out, 3)
         # output shape was (1, 3, H_out, W_out)
+        output_np = output_t.squeeze(0).permute(1, 2, 0).detach().cpu().numpy()
+        output_np = np.clip(output_np, 0.0, 1.0).astype(np.float32)
 
         return output_np
         

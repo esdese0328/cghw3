@@ -59,6 +59,8 @@ class Renderer:
             try:
                 if task_type == 'prepare_scene':
                     res = self._prepare_scene(*args, **kwargs)
+                elif task_type == 'render_with_controlnet':
+                    res = self._render_with_controlnet(*args, **kwargs)
                 elif task_type == 'render_dlss_comparison':
                     res = self._render_dlss_comparison(*args, **kwargs)
                 elif task_type == 'train_dlss':
@@ -97,6 +99,14 @@ class Renderer:
     def render_benchmark(self, camera_info: dict):
         print(" render_benchmark to task_queue...")
         self.task_queue.put(('render_benchmark', (camera_info,), {}))
+        success, result = self.result_queue.get()
+        if not success:
+            raise result
+        return result
+
+    def render_with_controlnet(self, b64_depth: str, prompt: str, camera_info: dict):
+        print(" render_with_controlnet to task_queue...")
+        self.task_queue.put(('render_with_controlnet', (b64_depth, prompt, camera_info), {}))
         success, result = self.result_queue.get()
         if not success:
             raise result
@@ -307,7 +317,7 @@ class Renderer:
         return color, linear_depth
 
 
-    def render_with_controlnet(self, b64_depth: str, prompt: str, camera_info: dict):
+    def _render_with_controlnet(self, b64_depth: str, prompt: str, camera_info: dict):
         """
         Executes ControlNet pipeline
 
@@ -333,6 +343,17 @@ class Renderer:
         low_res_color, low_res_depth = self._render_scene_to_fbo(camera)
         
         # Upscale
+        if self.dlss_upscaler is None:
+            self.dlss_upscaler = AIUpscaler(scale_factor=self.scale_factor)
+
+        weights_path = os.path.abspath(
+            os.path.join(os.path.dirname(__file__), "..", "model", "espcn_weights.pth")
+        )
+        if os.path.exists(weights_path):
+            self.dlss_upscaler.load_weights(weights_path)
+            high_res_color = self.dlss_upscaler.upscale(low_res_color, low_res_depth)
+        else:
+            high_res_color = self.dlss_upscaler.upscale_bilinear(low_res_color)
         
         
         # Convert DLSS output to PIL array
@@ -350,14 +371,21 @@ class Renderer:
             
         header, encoded = b64_depth.split(",", 1)
         data = base64.b64decode(encoded)
+        depth_pil = PIL.Image.open(BytesIO(data)).convert("L")
 
         
         # Invert to map Three.js Depth space to ControlNet expected space
+        depth_pil = PIL.ImageOps.invert(depth_pil)
         
         # ControlNet SD1.5 expects 512x512
+        controlnet_depth = depth_pil.resize((512, 512), PIL.Image.BILINEAR).convert("RGB")
 
+        if self.diffusion_model is None:
+            self.diffusion_model = Diffusion_Model()
 
-        return controlnet_pil
+        controlnet_pil = self.diffusion_model.generate(controlnet_depth, prompt)
+
+        return dlss_pil, controlnet_pil
     def _render_dlss_comparison(self, camera_info: dict):
         """
         Produce a comparison between DLSS OFF (Bilinear) and DLSS ON (AI Upscale).
@@ -374,18 +402,38 @@ class Renderer:
         self.scene.set_camera(cam)
         
         # Render low-res FBO natively
+        low_res_color, low_res_depth = self._render_scene_to_fbo(cam)
 
         
         # Check for weights and load (this may change self.dlss_upscaler.scale)
+        if self.dlss_upscaler is None:
+            self.dlss_upscaler = AIUpscaler(scale_factor=self.scale_factor)
+
+        weights_path = os.path.abspath(
+            os.path.join(os.path.dirname(__file__), "..", "model", "espcn_weights.pth")
+        )
+        has_weights = os.path.exists(weights_path)
+        if has_weights:
+            self.dlss_upscaler.load_weights(weights_path)
+
+        actual_scale = self.dlss_upscaler.scale
 
         
         # DLSS OFF (Bilinear) - use same scale as the AI model for fair comparison
+        dlss_off_np = self.dlss_upscaler.upscale_bilinear(low_res_color)
+        dlss_off_pil = PIL.Image.fromarray(
+            (np.clip(dlss_off_np, 0.0, 1.0) * 255).astype(np.uint8)
+        )
 
         
         if not has_weights:
-            return dlss_off_pil, None, f"state：no pth file, show Bilinear upscaled result"
+            return dlss_off_pil, None, "state: no pth file, show Bilinear upscaled result"
              
         # DLSS ON (torch.nn)
+        dlss_on_np = self.dlss_upscaler.upscale(low_res_color, low_res_depth)
+        dlss_on_pil = PIL.Image.fromarray(
+            (np.clip(dlss_on_np, 0.0, 1.0) * 255).astype(np.uint8)
+        )
         
         return dlss_off_pil, dlss_on_pil, f"Render Completed (ESPCN {actual_scale}x Upscaled from .pth)"
 
@@ -473,21 +521,136 @@ class Renderer:
         print(f"[Benchmark] LR rendered: {color_lr.shape}")
 
         # 2. Render High-Res Ground Truth (switch FBO resolution)
+        if self.dlss_upscaler is None:
+            self.dlss_upscaler = AIUpscaler(scale_factor=self.scale_factor)
 
+        weights_path = os.path.abspath(
+            os.path.join(os.path.dirname(__file__), "..", "model", "espcn_weights.pth")
+        )
+        has_weights = os.path.exists(weights_path)
+        if has_weights:
+            self.dlss_upscaler.load_weights(weights_path)
 
+        actual_scale = self.dlss_upscaler.scale
+        original_res = self.render_res
+        hr_res = original_res * actual_scale
+
+        def _release_fbo():
+            if self.fbo:
+                self.fbo.release()
+                self.color_tex.release()
+                self.depth_tex.release()
+                self.fbo = None
+                self.color_tex = None
+                self.depth_tex = None
+
+        try:
+            self.render_res = hr_res
+            _release_fbo()
+            color_hr, depth_hr = self._render_scene_to_fbo(cam)
+            print(f"[Benchmark] HR ground truth rendered: {color_hr.shape}")
+        finally:
+            self.render_res = original_res
+            _release_fbo()
 
         # 3. Generate upscaled variants
+        def _resize_np(color_np, scale, resample):
+            h, w = color_np.shape[:2]
+            img = PIL.Image.fromarray((np.clip(color_np, 0.0, 1.0) * 255).astype(np.uint8))
+            img = img.resize((w * scale, h * scale), resample)
+            return np.asarray(img).astype(np.float32) / 255.0
 
+        nearest_np = _resize_np(color_lr, actual_scale, PIL.Image.NEAREST)
+        bilinear_np = self.dlss_upscaler.upscale_bilinear(color_lr)
 
         # ESPCN upscale (load weights if available)
-
+        espcn_np = None
+        if has_weights:
+            espcn_np = self.dlss_upscaler.upscale(color_lr, depth_lr)
 
         # 4. Compute score metrics
+        def _match_size(img_np, target_np):
+            if img_np.shape[:2] == target_np.shape[:2]:
+                return img_np
+            target_h, target_w = target_np.shape[:2]
+            img = PIL.Image.fromarray((np.clip(img_np, 0.0, 1.0) * 255).astype(np.uint8))
+            img = img.resize((target_w, target_h), PIL.Image.BILINEAR)
+            return np.asarray(img).astype(np.float32) / 255.0
+
+        def _psnr(pred, target):
+            pred = _match_size(pred, target)
+            mse = float(np.mean((pred - target) ** 2))
+            if mse <= 1e-12:
+                return float("inf")
+            return 20.0 * np.log10(1.0 / np.sqrt(mse))
+
+        def _ssim(pred, target):
+            pred = _match_size(pred, target).astype(np.float64)
+            target = target.astype(np.float64)
+            scores = []
+            c1 = 0.01 ** 2
+            c2 = 0.03 ** 2
+            for c in range(3):
+                x = pred[:, :, c]
+                y = target[:, :, c]
+                mux = x.mean()
+                muy = y.mean()
+                sigx = ((x - mux) ** 2).mean()
+                sigy = ((y - muy) ** 2).mean()
+                sigxy = ((x - mux) * (y - muy)).mean()
+                score = ((2 * mux * muy + c1) * (2 * sigxy + c2)) / (
+                    (mux ** 2 + muy ** 2 + c1) * (sigx + sigy + c2)
+                )
+                scores.append(score)
+            return float(np.mean(scores))
+
+        status_lines = [
+            f"Benchmark resolution: LR {original_res}x{original_res}, HR {hr_res}x{hr_res}, scale {actual_scale}x",
+            f"Weights: {'loaded ' + weights_path if has_weights else 'not found; ESPCN skipped'}",
+            f"Nearest  - PSNR: {_psnr(nearest_np, color_hr):.2f} dB, SSIM: {_ssim(nearest_np, color_hr):.4f}",
+            f"Bilinear - PSNR: {_psnr(bilinear_np, color_hr):.2f} dB, SSIM: {_ssim(bilinear_np, color_hr):.4f}",
+        ]
+        if espcn_np is not None:
+            status_lines.append(f"ESPCN    - PSNR: {_psnr(espcn_np, color_hr):.2f} dB, SSIM: {_ssim(espcn_np, color_hr):.4f}")
+        else:
+            espcn_np = np.zeros_like(color_hr)
+            status_lines.append("ESPCN    - skipped because espcn_weights.pth was not found")
 
 
 
         # 5. Generate comparison grid
         print("[Benchmark] Generating comparison grid...")
+        from PIL import ImageDraw
+
+        def _tile(title, img_np):
+            img_np = _match_size(img_np, color_hr)
+            img = PIL.Image.fromarray((np.clip(img_np, 0.0, 1.0) * 255).astype(np.uint8))
+            tile = PIL.Image.new("RGB", (img.width, img.height + 28), (24, 24, 28))
+            tile.paste(img, (0, 28))
+            draw = ImageDraw.Draw(tile)
+            draw.text((8, 7), title, fill=(255, 255, 255))
+            return tile
+
+        tiles = [
+            _tile("Low-Res Render", nearest_np),
+            _tile("Nearest", nearest_np),
+            _tile("Bilinear", bilinear_np),
+            _tile("ESPCN" if has_weights else "ESPCN (no weights)", espcn_np),
+            _tile("Ground Truth", color_hr),
+        ]
+
+        cols = 3
+        rows = int(np.ceil(len(tiles) / cols))
+        tile_w, tile_h = tiles[0].size
+        grid_pil = PIL.Image.new("RGB", (cols * tile_w, rows * tile_h), (16, 16, 20))
+        for idx, tile in enumerate(tiles):
+            x = (idx % cols) * tile_w
+            y = (idx // cols) * tile_h
+            grid_pil.paste(tile, (x, y))
+
+        save_path = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "benchmark.png"))
+        grid_pil.save(save_path)
+        status_lines.append(f"Benchmark image saved to {save_path}")
 
         print(f"[Benchmark] Grid generated: {grid_pil.size}")
 
