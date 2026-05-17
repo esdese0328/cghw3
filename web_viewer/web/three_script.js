@@ -138,6 +138,7 @@ let isRecording = false;
 let recordedTrajectory = [];
 let recordIntervalId = null;
 let loadedModels = [];
+let currentGlbData = null;
 
 // catch Gradio screenshot request
 window.addEventListener('message', (event) => {
@@ -170,6 +171,9 @@ window.addEventListener('message', (event) => {
     }
     else if (event.data && event.data.type === 'load_glb_b64') {
         const dataUrl = event.data.data;
+        if (!dataUrl || dataUrl === currentGlbData) return;
+        currentGlbData = dataUrl;
+
         const gltfLoader = new GLTFLoader();
         console.log('load glb base64');
 
@@ -182,6 +186,7 @@ window.addEventListener('message', (event) => {
             scene.add(object);
             loadedModels.push(object);
             console.log('GLB load success');
+            window.parent.postMessage({ type: 'glb_loaded' }, '*');
             const box = new THREE.Box3().setFromObject(object);
             const center = box.getCenter(new THREE.Vector3());
             const size = box.getSize(new THREE.Vector3());
@@ -232,6 +237,7 @@ window.addEventListener('message', (event) => {
 
         }, undefined, function (error) {
             console.error('failed load GLB:', error);
+            currentGlbData = null;
         });
     }
     else if (event.data && event.data.type === 'start_record') {
@@ -276,3 +282,5 @@ window.addEventListener('message', (event) => {
         }, event.origin);
     }
 });
+
+window.parent.postMessage({ type: 'viewer_ready' }, '*');

@@ -203,16 +203,43 @@ with gr.Blocks(title="CG HW3") as demo:
         js="""
         function(b64) {
             if (!b64 || b64.length < 100) return;
-            console.log('postMessage sending GLB Base64...');
-            // wait iframe ready
-            setTimeout(() => {
+            window.LATEST_GLB_B64 = b64;
+
+            function sendGlbToViewers() {
                 const iframes = document.querySelectorAll('iframe');
                 iframes.forEach(iframe => {
-                    iframe.contentWindow.postMessage({
-                        type: 'load_glb_b64', 
-                        data: b64
-                    }, '*');
+                    if (iframe.contentWindow) {
+                        iframe.contentWindow.postMessage({
+                            type: 'load_glb_b64',
+                            data: window.LATEST_GLB_B64
+                        }, '*');
+                    }
                 });
+            }
+
+            if (!window.viewerReadyListenerAdded) {
+                window.addEventListener('message', function(e) {
+                    if (e.data && e.data.type === 'viewer_ready' && window.LATEST_GLB_B64) {
+                        console.log('viewer ready, sending GLB Base64...');
+                        sendGlbToViewers();
+                    } else if (e.data && e.data.type === 'glb_loaded' && window.GLB_SEND_INTERVAL) {
+                        clearInterval(window.GLB_SEND_INTERVAL);
+                        window.GLB_SEND_INTERVAL = null;
+                    }
+                });
+                window.viewerReadyListenerAdded = true;
+            }
+
+            console.log('postMessage sending GLB Base64 with retries...');
+            if (window.GLB_SEND_INTERVAL) clearInterval(window.GLB_SEND_INTERVAL);
+            let attempts = 0;
+            window.GLB_SEND_INTERVAL = setInterval(() => {
+                attempts += 1;
+                sendGlbToViewers();
+                if (attempts >= 20) {
+                    clearInterval(window.GLB_SEND_INTERVAL);
+                    window.GLB_SEND_INTERVAL = null;
+                }
             }, 500);
         }
         """
